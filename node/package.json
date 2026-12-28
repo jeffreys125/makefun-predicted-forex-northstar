@@ -1,0 +1,1 @@
+{"description":"Low-variance forex paper bot for predicted.gg (make.fun predicted-forex-week-01)","engines":{"node":">=22"},"name":"northstar-forex-calm","private":true,"scripts":{"bind":"node bind.mjs","bot":"node bot.mjs"},"type":"module","version":"1.0.0"}
