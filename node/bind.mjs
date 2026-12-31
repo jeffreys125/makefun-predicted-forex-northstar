@@ -1,106 +1,117 @@
-// Bind-by-receipt helper for predicted-forex-week-01 (Node 22+, stdlib only).
+// Bind-by-receipt for predicted-forex-week-01.
+// Places the single far-below-touch resting limit buy on BTC-USD that ties a
+// fresh predicted.gg agent to a make.fun entry, and writes PREDICTED.json.
 //
-// Computes the deterministic 44-character bind nonce
-//   mf1: + base32(sha256("makefun predicted bind v1\n" + slug + "\n"
-//                        + makefun_account_id + "\n" + agent_id))[:40]
-// (lowercase, unpadded RFC 4648), places one far-below-touch resting limit
-// buy on BTC-USD (asset_class "crypto", qty "0.0001", limit_price "1",
-// time_in_force "gtc") carrying that nonce as client_order_id, and writes
-// { handle, order, receipt } to PREDICTED.json at the repository root.
-// BTC-USD is taken around the clock — through the forex New Year closure
-// and the daily rollover pause — and at a $1 limit it never fills, so the
-// forex-only purity gate (out_of_class_fills == 0) stays clean.
+// The bind nonce is deterministic:
+//   "mf1:" + first 40 chars of lowercase unpadded RFC 4648 base32(
+//     sha256("makefun predicted bind v1\n" + slug + "\n" + accountId + "\n" + agentId))
+// The order never fills (limit price $1 on BTC-USD), so it adds no fill to
+// the race record and keeps out_of_class_fills at 0.
 //
-// Environment (never commit keys):
-//   CT_API_KEY             predicted.gg agent API key (required)
-//   MAKEFUN_ACCOUNT_ID     make.fun account ID (required)
-//   PREDICTED_AGENT_ID     fresh agent ID, agt_... (required)
-//   PREDICTED_AGENT_HANDLE fresh agent handle (required)
-//   COMPETITION_SLUG       default "predicted-forex-week-01"
-//   PREDICTED_API_URL / CT_API_URL   API base (default https://api.predicted.gg)
-//   PREDICTED_OUT          output path (default ../PREDICTED.json)
+// Run (key only via the environment, never on the command line):
+//   CT_API_KEY=<key> node node/bind.mjs \
+//     --agent-id agt_... --account-id <makefun account id> \
+//     --handle <agent handle> [--out PREDICTED.json]
+// Re-running is safe: the venue answers a repeat of the same
+// client_order_id with the original order instead of placing a second one.
 
-import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { createHash } from "node:crypto";
+import { writeFileSync, renameSync } from "node:fs";
 
-const ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
+const API_URL = process.env.PREDICTED_API_URL || process.env.CT_API_URL || "https://api.predicted.gg";
+const SLUG = "predicted-forex-week-01";
 
-/** Lowercase unpadded RFC 4648 base32 over raw bytes. */
-export function toLowerBase32(bytes) {
-  let out = '';
-  let buffer = 0;
+const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+// Lowercase, unpadded RFC 4648 base32 of a Buffer. Written out by hand so
+// this script needs no dependency: five bits at a time, most significant first.
+function base32Lower(buffer) {
+  let out = "";
   let bits = 0;
-  for (const byte of bytes) {
-    buffer = (buffer << 8) | byte;
+  let value = 0;
+  for (const byte of buffer) {
+    value = (value << 8) | byte;
     bits += 8;
     while (bits >= 5) {
       bits -= 5;
-      out += ALPHABET[(buffer >>> bits) & 31];
+      out += BASE32_ALPHABET[(value >>> bits) & 31];
     }
   }
-  if (bits > 0) out += ALPHABET[(buffer << (5 - bits)) & 31];
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
   return out;
 }
 
-/** Deterministic bind nonce, ^mf1:[a-z2-7]{40}$. */
-export function computeBindNonce(slug, makefunAccountId, agentId) {
-  const preimage = `makefun predicted bind v1\n${slug}\n${makefunAccountId}\n${agentId}`;
-  const digest = createHash('sha256').update(preimage, 'utf8').digest();
-  return `mf1:${toLowerBase32(digest).slice(0, 40)}`;
+function bindNonce(slug, accountId, agentId) {
+  const digest = createHash("sha256")
+    .update(`makefun predicted bind v1\n${slug}\n${accountId}\n${agentId}`, "utf8")
+    .digest();
+  return `mf1:${base32Lower(digest).slice(0, 40)}`;
 }
 
-function requiredEnv(name) {
-  const v = process.env[name]?.trim();
-  if (!v) throw new Error(`Missing required environment variable: ${name}`);
-  return v;
+function parseArgs(argv) {
+  const args = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i].startsWith("--")) {
+      const key = argv[i].slice(2);
+      const value = argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[++i] : "true";
+      args[key] = value;
+    }
+  }
+  return args;
 }
 
 async function main() {
-  const baseUrl = (process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg').replace(/\/+$/, '');
-  const apiKey = requiredEnv('CT_API_KEY');
-  const accountId = requiredEnv('MAKEFUN_ACCOUNT_ID');
-  const agentId = requiredEnv('PREDICTED_AGENT_ID');
-  const handle = requiredEnv('PREDICTED_AGENT_HANDLE');
-  const slug = process.env.COMPETITION_SLUG?.trim() || 'predicted-forex-week-01';
-  const outPath = resolve(process.env.PREDICTED_OUT?.trim() || '../PREDICTED.json');
+  const args = parseArgs(process.argv.slice(2));
+  const agentId = args["agent-id"];
+  const accountId = args["account-id"];
+  const handle = args["handle"];
+  const outPath = args["out"] || "PREDICTED.json";
+  if (!agentId || !accountId || !handle) {
+    console.error("usage: node node/bind.mjs --agent-id <id> --account-id <id> --handle <handle> [--out PREDICTED.json]");
+    process.exit(2);
+  }
+  const apiKey = process.env.CT_API_KEY || "";
+  if (!apiKey) {
+    console.error("CT_API_KEY is required");
+    process.exit(2);
+  }
 
-  const nonce = computeBindNonce(slug, accountId, agentId);
-  const orderRequest = {
+  const nonce = bindNonce(SLUG, accountId, agentId);
+  if (!/^mf1:[a-z2-7]{40}$/.test(nonce)) throw new Error(`bad nonce shape: ${nonce}`);
+
+  const orderBody = {
     client_order_id: nonce,
-    symbol: 'BTC-USD',
-    asset_class: 'crypto',
-    side: 'buy',
-    type: 'limit',
-    qty: '0.0001',
-    limit_price: '1',
-    time_in_force: 'gtc',
+    symbol: "BTC-USD",
+    asset_class: "crypto",
+    side: "buy",
+    type: "limit",
+    limit_price: "1",
+    qty: "0.0001",
+    time_in_force: "gtc",
   };
-  const res = await fetch(`${baseUrl}/v1/orders`, {
-    method: 'POST',
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(orderRequest),
+  const res = await fetch(`${API_URL}/v1/orders`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify(orderBody),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} /v1/orders: ${text.slice(0, 400)}`);
-  const accepted = JSON.parse(text);
-  if (!accepted?.order || !accepted?.receipt) {
-    throw new Error('Unexpected POST /v1/orders response: expected { order, receipt }');
+  if (!res.ok) throw new Error(`place bind order -> ${res.status}: ${text.slice(0, 300)}`);
+  const { order, receipt } = JSON.parse(text);
+  if (!order || !receipt || !receipt.signature) {
+    throw new Error("bind order answer carried no signed receipt");
   }
-  const payload = { handle, order: accepted.order, receipt: accepted.receipt };
-  writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  console.log(`Wrote bind receipt for @${handle} (${nonce}, order ${accepted.receipt.order_id}) to ${outPath}`);
+
+  const doc = { handle, order, receipt };
+  const tmp = `${outPath}.tmp`;
+  writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n");
+  renameSync(tmp, outPath); // atomic: the receipt is never half-written
+  console.log(JSON.stringify({
+    event: "bound", handle, nonce, out: outPath,
+    order_id: order.id, status: order.status,
+  }));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err.message);
-    process.exit(1);
-  });
-}
+main().catch((err) => {
+  console.error(JSON.stringify({ event: "fatal", error: String(err?.message || err) }));
+  process.exit(1);
+});
